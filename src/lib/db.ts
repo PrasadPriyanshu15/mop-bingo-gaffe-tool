@@ -40,6 +40,8 @@ export interface Award {
 export interface ReelStopCandidate {
   values: number[];
   presentationId?: number;
+  /** Type 2 only: RNG of segments 2+ (the free-game stream) on its own. */
+  fgValues?: number[];
 }
 
 /**
@@ -620,6 +622,7 @@ export async function findAwardsByFacade(
 export interface MatchedReelStop {
   values: number[];
   presentationId?: number;
+  fgValues?: number[];
   amount: number;
   awardId: number;
 }
@@ -635,7 +638,7 @@ export interface MatchedReelStop {
 export async function findReelStopsMatching(
   h: DbHandle,
   facadeId: number,
-  predicate: (values: number[]) => boolean,
+  predicate: (values: number[], fgValues?: number[]) => boolean,
   opts?: {
     maxResults?: number;
     perAwardCap?: number;
@@ -661,21 +664,35 @@ export async function findReelStopsMatching(
       break;
     }
     const awardLimit = Math.min(perAwardCap, remaining, award.totalCount);
-    const cands = await getReelStops(h, award, awardLimit);
-    for (const c of cands) {
-      scannedCandidates++;
-      if (predicate(c.values)) {
-        results.push({
-          values: c.values,
-          presentationId: c.presentationId,
-          amount: award.amount,
-          awardId: award.awardId,
-        });
-        if (results.length >= maxResults) {
-          capped = true;
-          break;
+    // Read the award in bounded batches so a huge award (millions of
+    // presentations) never loads into memory at once, and yield between
+    // batches so the UI stays responsive and Cancel/Exit takes effect.
+    const BATCH = 2000;
+    for (let off = 0; off < awardLimit && !capped; off += BATCH) {
+      if (opts?.shouldStop?.()) break;
+      const n = Math.min(BATCH, awardLimit - off);
+      const cands = await getReelStops(h, {
+        ...award,
+        sequenceStart: award.sequenceStart + off,
+        totalCount: n,
+      });
+      for (const c of cands) {
+        scannedCandidates++;
+        if (predicate(c.values, c.fgValues)) {
+          results.push({
+            values: c.values,
+            fgValues: c.fgValues,
+            presentationId: c.presentationId,
+            amount: award.amount,
+            awardId: award.awardId,
+          });
+          if (results.length >= maxResults) {
+            capped = true;
+            break;
+          }
         }
       }
+      await new Promise((r) => setTimeout(r, 0));
     }
     if (
       scannedCandidates >= maxScannedCandidates &&
@@ -796,6 +813,7 @@ async function getSegmentReelStops(
   // Group segments per presentation, preserving SegmentIndex order (the query
   // sorts by it), then concatenate each group's comma-separated RngValues.
   const byPid = new Map<number, string[]>();
+  const fgByPid = new Map<number, string[]>();
   const order: number[] = [];
   for (const r of rows as any[][]) {
     const pid = Number(r[0]);
@@ -806,6 +824,11 @@ async function getSegmentReelStops(
       order.push(pid);
     }
     arr.push(String(r[2] ?? ""));
+    if (Number(r[1]) >= 2) {
+      let fa = fgByPid.get(pid);
+      if (!fa) fgByPid.set(pid, (fa = []));
+      fa.push(String(r[2] ?? ""));
+    }
   }
   const out: ReelStopCandidate[] = [];
   for (const pid of order) {
@@ -813,7 +836,12 @@ async function getSegmentReelStops(
     if (!rngLenOk(values.length, rngLen)) continue;
     if (pattern && !matchesPattern(values, pattern)) continue;
     if (advanced.length && !matchesAdvanced(values, advanced)) continue;
-    out.push({ values, presentationId: pid });
+    const fg = fgByPid.get(pid);
+    out.push({
+      values,
+      presentationId: pid,
+      fgValues: fg ? parseRng(fg.join(",")) : undefined,
+    });
   }
   return out;
 }

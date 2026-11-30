@@ -329,6 +329,12 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
     // Symbol search -----------------------------------------------------
     // Whether the symbol-search section is expanded.
     const [symOpen, setSymOpen] = useState(false);
+    // Whether the symbol-search results list is expanded.
+    const [symResultsOpen, setSymResultsOpen] = useState(true);
+    // Result rows (by key) the user has expanded; rows start collapsed.
+    const [symRowsOpen, setSymRowsOpen] = useState<Set<string>>(new Set());
+    // Which game's reel strips the symbol search scans.
+    const [symGame, setSymGame] = useState<"base" | "feature">("base");
     // Selected target symbol per reel (null = any). Length tracks reels.length.
     const [symSel, setSymSel] = useState<(string | null)[]>([]);
     // Exact symbol counts required across the whole visible slot grid.
@@ -337,7 +343,9 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
     const [symFacadeId, setSymFacadeId] = useState<number | null>(null);
     const [symSearching, setSymSearching] = useState(false);
     const [symError, setSymError] = useState<string | null>(null);
-    const [symResults, setSymResults] = useState<MatchedReelStop[] | null>(null);
+    const [symResults, setSymResults] = useState<
+      (MatchedReelStop & { spins?: number[] })[] | null
+    >(null);
     const [symCapped, setSymCapped] = useState(false);
     const [symScanCapped, setSymScanCapped] = useState(false);
     const [symProgress, setSymProgress] = useState<{
@@ -374,6 +382,9 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
     const [fgCountSym, setFgCountSym] = useState<string>("");
     const [fgCountN, setFgCountN] = useState(2);
     const [fgSearching, setFgSearching] = useState(false);
+    // Free-game results: whole list open/closed, plus expanded rows (by index).
+    const [fgResultsOpen, setFgResultsOpen] = useState(true);
+    const [fgRowsOpen, setFgRowsOpen] = useState<Set<number>>(new Set());
     const [fgSearchError, setFgSearchError] = useState<string | null>(null);
     const [fgSearchResults, setFgSearchResults] = useState<FgMatch[] | null>(
       null
@@ -459,18 +470,20 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
     }
 
     // Distinct symbols per reel, for the dropdowns (sorted for scanning).
+    const symSrcReels = symGame === "feature" ? fgReels : reels;
     const symOptions = useMemo(
       () =>
-        (reels ?? []).map((r) =>
+        (symSrcReels ?? []).map((r) =>
           Array.from(new Set(r.symbols)).sort((a, b) => a.localeCompare(b))
         ),
-      [reels]
+      [symSrcReels]
     );
     const symAnywhereOptions = useMemo(
-      () => Array.from(new Set((reels ?? []).flatMap((r) => r.symbols))).sort(
-        (a, b) => a.localeCompare(b)
-      ),
-      [reels]
+      () =>
+        Array.from(
+          new Set((symSrcReels ?? []).flatMap((r) => r.symbols))
+        ).sort((a, b) => a.localeCompare(b)),
+      [symSrcReels]
     );
 
     // Occurrence number for each SCAT / Empty_credit cell, numbered continuously
@@ -572,6 +585,89 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
       return null;
     }
 
+    // Feature-game spins for a DB candidate, each with its landing index per
+    // reel and the reel strips it reads. Default extractor, or — with the
+    // custom weighted/advanced mapping on — the viewer's interval/start
+    // parameters and per-spin set rules. Shared by both feature searches.
+    function featureSpinTests(
+      values: number[],
+      fgValues: number[] | undefined,
+      baseReels: ReelStrip[]
+    ): { l: number[]; rs: ReelStrip[] }[] {
+      if (fgCustomMode) {
+        const nums = fgValues ?? values;
+        const interval = fgFeatureEnd - fgFeatureStart + 1;
+        if (interval <= 0 || fgFeatureStart < 0) return [];
+        const out: { l: number[]; rs: ReelStrip[] }[] = [];
+        const count = Math.max(
+          0,
+          Math.floor((nums.length - fgFeatureStart) / interval)
+        );
+        for (let i = 0; i < count; i++) {
+          const s0 = fgFeatureStart + i * interval;
+          const stops = fgReelStopsStart + i * interval;
+          const setI =
+            getMatchingFgSetIndex(nums.slice(s0, s0 + interval)) ??
+            fgReelSetIdx;
+          const rs = fgReelSets?.[setI]?.reels ?? baseReels;
+          out.push({
+            rs,
+            l: rs.map((r, j) => rngToIndex(nums[stops + j] ?? 0, r)),
+          });
+        }
+        return out;
+      }
+      return freeSpinsFromRng(values).map((spin) => ({
+        rs: baseReels,
+        l: baseReels.map((_, j) => spin[j] ?? 0),
+      }));
+    }
+
+    // Parse the Config-section DB-search filters (reelStop pattern, RNG count,
+    // advanced rules) into a candidate check, or an error message.
+    function buildDbFilterCheck():
+      | { pass: (values: number[]) => boolean }
+      | { error: string } {
+      const dbFilters = getDbFilters?.() ?? null;
+      const pat = parsePattern(dbFilters?.pattern ?? "");
+      const patActive = patternIsActive(pat);
+      const advRules: AdvancedRule[] = [];
+      for (const r of dbFilters?.advanced ?? []) {
+        const pos = parseRange(r.pos);
+        const val = parseRange(r.val);
+        if (r.pos.trim() === "" && r.val.trim() === "") continue;
+        if (!pos || !val)
+          return {
+            error:
+              "Advanced filter: position and value must each be a number or a range like 20-30.",
+          };
+        advRules.push({ pos, val });
+      }
+      let lenMin: number | null = null;
+      let lenMax: number | null = null;
+      const lenStr = (dbFilters?.maxRng ?? "").trim();
+      if (lenStr !== "") {
+        const m = lenStr.match(/^(\d+)\s*-\s*(\d+)$/);
+        if (m) {
+          lenMin = Math.min(Number(m[1]), Number(m[2]));
+          lenMax = Math.max(Number(m[1]), Number(m[2]));
+        } else if (/^\d+$/.test(lenStr)) {
+          lenMax = Number(lenStr);
+        } else {
+          return {
+            error: "RNG count must be a positive number or range like 100-300.",
+          };
+        }
+      }
+      return {
+        pass: (values) =>
+          (lenMin == null || values.length >= lenMin) &&
+          (lenMax == null || values.length <= lenMax) &&
+          (!patActive || matchesPattern(values, pat)) &&
+          matchesAdvanced(values, advRules),
+      };
+    }
+
     async function handleFgFile(file: File) {
       setFgError(null);
       try {
@@ -647,12 +743,28 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
     // The RNG value still drives the landing (offset) row; the match just looks
     // across the whole visible window rather than only that row.
     async function runSymbolSearch(anywhereSymbols?: string[]) {
-      if (!dbHandle || !reels) return;
+      if (!dbHandle) return;
+      const feature = symGame === "feature";
+      const srcReels = feature ? fgReels : reels;
+      if (!srcReels) {
+        setSymError(
+          feature
+            ? "Load the free-game reel file above first."
+            : "Load a reel file first."
+        );
+        return;
+      }
       if (symFacadeId == null) {
         setSymError("Select a bet line to search.");
         return;
       }
-      const wanted = reels.map((_, i) => symSel[i] ?? null);
+      if (feature && fgCustomMode && (fgFeatureEnd < fgFeatureStart || fgFeatureStart < 0)) {
+        setSymError(
+          "Custom feature mapping: “Feature ends at” must be ≥ “Feature starts from”."
+        );
+        return;
+      }
+      const wanted = srcReels.map((_, i) => symSel[i] ?? null);
       const exactCounts = anywhereSymbols ? new Map<string, number>() : null;
       for (const symbol of anywhereSymbols ?? []) {
         if (symbol) exactCounts?.set(symbol, (exactCounts.get(symbol) ?? 0) + 1);
@@ -667,80 +779,80 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
       // value at values[start + i], so pointing the slot window at a feature
       // segment (later in the stream) searches that feature's landings, not the
       // base game's first values.
-      const win = { rows, offset, start: slotStart };
+      const win = feature
+        ? { rows: fgRows, offset: fgOffset, start: 0 }
+        : { rows, offset, start: slotStart };
 
       // Honor the DB-search filters (reelStop pattern, RNG count, advanced
-      // rules). When they're all empty this stays a no-op and the symbol
-      // search runs over the whole bet line.
-      const dbFilters = getDbFilters?.() ?? null;
-      const pat = parsePattern(dbFilters?.pattern ?? "");
-      const patActive = patternIsActive(pat);
-      const advRules: AdvancedRule[] = [];
-      for (const r of dbFilters?.advanced ?? []) {
-        const pos = parseRange(r.pos);
-        const val = parseRange(r.val);
-        if (r.pos.trim() === "" && r.val.trim() === "") continue;
-        if (!pos || !val) {
-          setSymError(
-            "Advanced filter: position and value must each be a number or a range like 20-30."
-          );
-          return;
-        }
-        advRules.push({ pos, val });
+      // rules). When they're all empty this stays a no-op.
+      const filterCheck = buildDbFilterCheck();
+      if ("error" in filterCheck) {
+        setSymError(filterCheck.error);
+        return;
       }
-      let lenMin: number | null = null;
-      let lenMax: number | null = null;
-      const lenStr = (dbFilters?.maxRng ?? "").trim();
-      if (lenStr !== "") {
-        const m = lenStr.match(/^(\d+)\s*-\s*(\d+)$/);
-        if (m) {
-          lenMin = Math.min(Number(m[1]), Number(m[2]));
-          lenMax = Math.max(Number(m[1]), Number(m[2]));
-        } else if (/^\d+$/.test(lenStr)) {
-          lenMax = Number(lenStr);
-        } else {
-          setSymError("RNG count must be a positive number or range like 100-300.");
-          return;
-        }
-      }
-      const passesDbFilters = (values: number[]): boolean =>
-        (lenMin == null || values.length >= lenMin) &&
-        (lenMax == null || values.length <= lenMax) &&
-        (!patActive || matchesPattern(values, pat)) &&
-        matchesAdvanced(values, advRules);
+      const passesDbFilters = filterCheck.pass;
 
-      const predicate = (values: number[]): boolean => {
-        if (!passesDbFilters(values)) return false;
+      // Spins to test for a candidate, each with the landing index per reel
+      // and the reel strips that spin reads. Base game: one spin (the
+      // candidate's own set rule). Feature game: default extractor, or — when
+      // the custom weighted/advanced mapping is on — the same interval/start
+      // parameters and per-spin set rules the free-game viewer uses.
+      type SpinTest = { l: (number | undefined)[]; rs: ReelStrip[] };
+      const spinsOf = (values: number[], fgValues?: number[]): SpinTest[] => {
+        if (!feature) {
+          const rs =
+            sets?.[getMatchingSetIndex(values) ?? setIdx]?.reels ?? srcReels;
+          return [
+            {
+              rs,
+              l: rs.map((r, i) => {
+                const rng = values[win.start + i];
+                return rng == null ? undefined : rngToIndex(rng, r);
+              }),
+            },
+          ];
+        }
+        return featureSpinTests(values, fgValues, srcReels);
+      };
+
+      const spinOk = (
+        landings: (number | undefined)[],
+        rs: ReelStrip[]
+      ): boolean => {
         if (exactCounts) {
           const counts = new Map<string, number>();
-          for (let i = 0; i < reels.length; i++) {
-            const rng = values[win.start + i];
-            if (rng == null) return false;
-            const reel = reels[i];
-            const landing = rngToIndex(rng, reel);
+          let scatTotal = 0;
+          for (let i = 0; i < rs.length; i++) {
+            const landing = landings[i];
+            if (landing == null) return false;
+            const reel = rs[i];
             for (let k = 0; k < win.rows; k++) {
-              const symbol = reel.symbols[
-                wrap(landing - win.offset + k, reel.symbols.length)
-              ];
+              const symbol =
+                reel.symbols[
+                  wrap(landing - win.offset + k, reel.symbols.length)
+                ];
               counts.set(symbol, (counts.get(symbol) ?? 0) + 1);
+              if (isScatter(symbol)) scatTotal++;
             }
           }
           return Array.from(exactCounts).every(
-            ([symbol, count]) => (counts.get(symbol) ?? 0) === count
+            ([symbol, count]) =>
+              (symbol === FG_ANY_SCAT
+                ? scatTotal
+                : counts.get(symbol) ?? 0) === count
           );
         }
-
-        for (let i = 0; i < reels.length; i++) {
+        for (let i = 0; i < rs.length; i++) {
           const want = wanted[i];
           if (!want) continue;
-          const rng = values[win.start + i];
-          if (rng == null) return false;
-          const reel = reels[i];
+          const p = landings[i];
+          if (p == null) return false;
+          const reel = rs[i];
           const L = reel.symbols.length;
-          const p = rngToIndex(rng, reel);
           let found = false;
           for (let k = 0; k < win.rows; k++) {
-            if (reel.symbols[wrap(p - win.offset + k, L)] === want) {
+            const cell = reel.symbols[wrap(p - win.offset + k, L)];
+            if (want === FG_ANY_SCAT ? isScatter(cell) : cell === want) {
               found = true;
               break;
             }
@@ -750,11 +862,28 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
         return true;
       };
 
+      // 1-based spin numbers that satisfy the search (base game: just [1]).
+      const matchingSpins = (
+        values: number[],
+        fgValues?: number[]
+      ): number[] => {
+        const hits: number[] = [];
+        spinsOf(values, fgValues).forEach(({ l, rs }, si) => {
+          if (spinOk(l, rs)) hits.push(si + 1);
+        });
+        return hits;
+      };
+
+      const predicate = (values: number[], fgValues?: number[]): boolean =>
+        passesDbFilters(values) && matchingSpins(values, fgValues).length > 0;
+
       const myId = ++symRunId.current;
       const stale = () => symRunId.current !== myId;
       setSymSearching(true);
       setSymError(null);
       setSymResults(null);
+      setSymResultsOpen(true);
+      setSymRowsOpen(new Set());
       setSymUsedKey(null);
       setSymCapped(false);
       setSymScanCapped(false);
@@ -776,7 +905,14 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
           }
         );
         if (stale()) return;
-        setSymResults(results);
+        setSymResults(
+          feature
+            ? results.map((m) => ({
+                ...m,
+                spins: matchingSpins(m.values, m.fgValues),
+              }))
+            : results
+        );
         setSymCapped(capped);
         setSymScanCapped(scanCapped);
       } catch (e) {
@@ -903,17 +1039,29 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
           );
       }
 
+      if (fgCustomMode && (fgFeatureEnd < fgFeatureStart || fgFeatureStart < 0)) {
+        setFgSearchError(
+          "Custom feature mapping: “Feature ends at” must be ≥ “Feature starts from”."
+        );
+        return;
+      }
+      const filterCheck = buildDbFilterCheck();
+      if ("error" in filterCheck) {
+        setFgSearchError(filterCheck.error);
+        return;
+      }
+      const passesDbFilters = filterCheck.pass;
       const reelsFg = fgReels;
       // Snapshot the grid window so the predicate is stable for this run.
       const win = { rows: fgRows, offset: fgOffset };
 
       // Symbols visible in one spin's grid (all reels × the offset window).
-      const spinCells = (spin: number[]): string[] => {
+      const spinCells = (t: { l: number[]; rs: ReelStrip[] }): string[] => {
         const cells: string[] = [];
-        for (let j = 0; j < reelsFg.length; j++) {
-          const reel = reelsFg[j];
+        for (let j = 0; j < t.rs.length; j++) {
+          const reel = t.rs[j];
           const L = reel.symbols.length;
-          const landing = spin[j] ?? 0;
+          const landing = t.l[j] ?? 0;
           for (let k = 0; k < win.rows; k++)
             cells.push(reel.symbols[wrap(landing - win.offset + k, L)]);
         }
@@ -922,20 +1070,25 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
 
       // 1-based numbers of the candidate's free spins that satisfy the search.
       // Empty ⇒ candidate doesn't match.
-      const matchingSpins = (values: number[]): number[] => {
+      const matchingSpins = (
+        values: number[],
+        fgValues?: number[]
+      ): number[] => {
         const hits: number[] = [];
-        freeSpinsFromRng(values).forEach((spin, si) => {
-          if (spinMatches(spinCells(spin))) hits.push(si + 1);
+        featureSpinTests(values, fgValues, reelsFg).forEach((t, si) => {
+          if (spinMatches(spinCells(t))) hits.push(si + 1);
         });
         return hits;
       };
 
-      const predicate = (values: number[]): boolean =>
-        matchingSpins(values).length > 0;
+      const predicate = (values: number[], fgValues?: number[]): boolean =>
+        passesDbFilters(values) && matchingSpins(values, fgValues).length > 0;
 
       const myId = ++fgSearchRunId.current;
       const stale = () => fgSearchRunId.current !== myId;
       setFgSearching(true);
+      setFgResultsOpen(true);
+      setFgRowsOpen(new Set());
       setFgSearchError(null);
       setFgSearchResults(null);
       setFgSearchCapped(false);
@@ -957,7 +1110,10 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
         if (stale()) return;
         // Tag each hit with the free-spin number(s) where the match was seen.
         setFgSearchResults(
-          results.map((m) => ({ ...m, spins: matchingSpins(m.values) }))
+          results.map((m) => ({
+            ...m,
+            spins: matchingSpins(m.values, m.fgValues),
+          }))
         );
         setFgSearchCapped(capped);
       } catch (e) {
@@ -1825,8 +1981,50 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
 
                   {symOpen && (
                   <>
+                  <div
+                    className="sym-game-toggle"
+                    role="group"
+                    aria-label="Game to search"
+                    style={{ display: "flex", gap: 6, margin: "8px 0" }}
+                  >
+                    {(["base", "feature"] as const).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        className={
+                          "btn btn-small" + (symGame === g ? " active" : "")
+                        }
+                        aria-pressed={symGame === g}
+                        style={
+                          symGame === g
+                            ? {
+                                fontWeight: 700,
+                                outline: "2px solid currentColor",
+                              }
+                            : undefined
+                        }
+                        disabled={symSearching}
+                        onClick={() => {
+                          if (symGame === g) return;
+                          setSymGame(g);
+                          setSymSel([]);
+                          setSymAnywhereSyms([""]);
+                          setSymResults(null);
+                          setSymError(null);
+                        }}
+                      >
+                        {g === "base" ? "Base game" : "Feature game"}
+                      </button>
+                    ))}
+                  </div>
+                  {symGame === "feature" && !fgReels && (
+                    <p className="muted small">
+                      Load the free-game reel strips (Free-game section) to
+                      search the feature game.
+                    </p>
+                  )}
                   <div className="sym-dropdowns">
-                    {reels.map((r, i) => (
+                    {(symSrcReels ?? []).map((r, i) => (
                       <label key={i} className="db-field">
                         <span className="db-label">{r.name}</span>
                         <select
@@ -1835,7 +2033,7 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                           onChange={(e) => {
                             const v = e.target.value || null;
                             setSymSel((prev) => {
-                              const next = reels.map(
+                              const next = (symSrcReels ?? []).map(
                                 (_, j) => prev[j] ?? null
                               );
                               next[i] = v;
@@ -1844,6 +2042,9 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                           }}
                         >
                           <option value="">(any)</option>
+                          {symOptions[i]?.some((x) => isScatter(x)) && (
+                            <option value={FG_ANY_SCAT}>Any scatter</option>
+                          )}
                           {symOptions[i]?.map((s) => (
                             <option key={s} value={s}>
                               {s}
@@ -1898,7 +2099,7 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                         type="button"
                         className="btn btn-small"
                         onClick={() => {
-                          setSymSel(reels.map(() => null));
+                          setSymSel([]);
                           setSymAnywhereSyms([""]);
                           setSymResults(null);
                           setSymError(null);
@@ -1910,13 +2111,24 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                   </div>
 
                   <p className="muted small">
-                    Scans the active set (
-                    <strong>
-                      {sets && sets.length > 1
-                        ? sets[setIdx]?.name || `Set ${setIdx + 1}`
-                        : "loaded reels"}
-                    </strong>
-                    ) reading each reel from RNG start {slotStart}.
+                    {symGame === "feature" ? (
+                      <>
+                        Scans the feature-game reels: a candidate matches when
+                        any single free spin shows the symbols (exact counts
+                        within that one spin, never summed across spins) in
+                        the feature grid ({fgRows} row{fgRows === 1 ? "" : "s"}).
+                      </>
+                    ) : (
+                      <>
+                        Scans the active set (
+                        <strong>
+                          {sets && sets.length > 1
+                            ? sets[setIdx]?.name || `Set ${setIdx + 1}`
+                            : "loaded reels"}
+                        </strong>
+                        ) reading each reel from RNG start {slotStart}.
+                      </>
+                    )}
                   </p>
 
                   <div className="sym-anywhere-search">
@@ -1939,6 +2151,11 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                             }
                           >
                             <option value="">Choose symbol</option>
+                            {symAnywhereOptions.some((x) => isScatter(x)) && (
+                              <option value={FG_ANY_SCAT}>
+                                Any scatter (SCAT, DScat, …)
+                              </option>
+                            )}
                             {symAnywhereOptions.map((option) => (
                               <option key={option} value={option}>
                                 {option}
@@ -2005,13 +2222,43 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                       </p>
                     ) : (
                       <>
-                        <p className="muted small">
-                          {symResults.length} match
-                          {symResults.length === 1 ? "" : "es"}
-                          {symCapped ? " (first 100)" : ""}
-                          {symScanCapped && " (scan limit reached)"}:
-                        </p>
+                        <button
+                          type="button"
+                          className="panel-title panel-title-toggle"
+                          onClick={() => setSymResultsOpen((v) => !v)}
+                          aria-expanded={symResultsOpen}
+                        >
+                          <span>
+                            {symResultsOpen ? "▾" : "▸"} Results —{" "}
+                            {symResults.length} match
+                            {symResults.length === 1 ? "" : "es"}
+                            {symCapped ? " (first 100)" : ""}
+                            {symScanCapped && " (scan limit reached)"}
+                          </span>
+                        </button>
+                        {symResultsOpen && (
+                        <>
                         <div className="rng-pos-bar">
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            onClick={() =>
+                              setSymRowsOpen(
+                                symRowsOpen.size > 0
+                                  ? new Set()
+                                  : new Set(
+                                      symResults.map(
+                                        (m, i) =>
+                                          `${m.awardId}:${
+                                            m.presentationId ?? "none"
+                                          }:${i}`
+                                      )
+                                    )
+                              )
+                            }
+                          >
+                            {symRowsOpen.size > 0 ? "Collapse all" : "Expand all"}
+                          </button>
                           <label htmlFor="sym-rng-pos-input">
                             Highlight RNG position
                           </label>
@@ -2048,6 +2295,7 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                               symHighlightPos.trim() === ""
                                 ? -1
                                 : Number.parseInt(symHighlightPos, 10);
+                            const rowOpen = symRowsOpen.has(rowKey);
                             return (
                               <div
                                 key={i}
@@ -2057,6 +2305,22 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                 }
                               >
                                 <div className="sym-result-meta">
+                                  <button
+                                    type="button"
+                                    className="reelstop-btn"
+                                    aria-expanded={rowOpen}
+                                    title={rowOpen ? "Collapse" : "Expand"}
+                                    onClick={() =>
+                                      setSymRowsOpen((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(rowKey)) next.delete(rowKey);
+                                        else next.add(rowKey);
+                                        return next;
+                                      })
+                                    }
+                                  >
+                                    {rowOpen ? "▾" : "▸"}
+                                  </button>
                                   <span
                                     className="reelstop-pid"
                                     title="Award amount"
@@ -2077,7 +2341,17 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                       P#{m.presentationId}
                                     </span>
                                   )}
+                                  {m.spins && m.spins.length > 0 && (
+                                    <span
+                                      className="reelstop-pid"
+                                      title="Free spin number(s) showing the match"
+                                    >
+                                      FS {m.spins.join(",")}
+                                    </span>
+                                  )}
                                 </div>
+                                {rowOpen && (
+                                <>
                                 <span className="reelstop-vals" title={text}>
                                   [
                                   {m.values.map((value, position) => (
@@ -2123,10 +2397,14 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                 >
                                   slot
                                 </button>
+                                </>
+                                )}
                               </div>
                             );
                           })}
                         </div>
+                        </>
+                        )}
                       </>
                     ))}
                   </>
@@ -2573,11 +2851,40 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                               </p>
                             ) : (
                               <>
-                                <p className="muted small">
-                                  {fgSearchResults.length} match
-                                  {fgSearchResults.length === 1 ? "" : "es"}
-                                  {fgSearchCapped ? " (first 100)" : ""}:
-                                </p>
+                                <button
+                                  type="button"
+                                  className="panel-title panel-title-toggle"
+                                  onClick={() => setFgResultsOpen((v) => !v)}
+                                  aria-expanded={fgResultsOpen}
+                                >
+                                  <span>
+                                    {fgResultsOpen ? "▾" : "▸"} Results —{" "}
+                                    {fgSearchResults.length} match
+                                    {fgSearchResults.length === 1 ? "" : "es"}
+                                    {fgSearchCapped ? " (first 100)" : ""}
+                                  </span>
+                                </button>
+                                {fgResultsOpen && (
+                                <>
+                                <div className="rng-pos-bar">
+                                  <button
+                                    type="button"
+                                    className="btn btn-small"
+                                    onClick={() =>
+                                      setFgRowsOpen(
+                                        fgRowsOpen.size > 0
+                                          ? new Set()
+                                          : new Set(
+                                              fgSearchResults.map((_, i) => i)
+                                            )
+                                      )
+                                    }
+                                  >
+                                    {fgRowsOpen.size > 0
+                                      ? "Collapse all"
+                                      : "Expand all"}
+                                  </button>
+                                </div>
                                 <div className="reelstop-list">
                                   {fgSearchResults.map((m, i) => {
                                     const text = `[${m.values.join(",")}]`;
@@ -2589,12 +2896,29 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                             m.values.length - 8
                                           }]`
                                         : text;
+                                    const rowOpen = fgRowsOpen.has(i);
                                     return (
                                       <div
                                         key={i}
                                         className="reelstop sym-result"
                                       >
                                         <div className="sym-result-meta">
+                                          <button
+                                            type="button"
+                                            className="reelstop-btn"
+                                            aria-expanded={rowOpen}
+                                            title={rowOpen ? "Collapse" : "Expand"}
+                                            onClick={() =>
+                                              setFgRowsOpen((prev) => {
+                                                const next = new Set(prev);
+                                                if (next.has(i)) next.delete(i);
+                                                else next.add(i);
+                                                return next;
+                                              })
+                                            }
+                                          >
+                                            {rowOpen ? "▾" : "▸"}
+                                          </button>
                                           <span
                                             className="reelstop-pid"
                                             title="Award amount"
@@ -2626,6 +2950,8 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                             </span>
                                           )}
                                         </div>
+                                        {rowOpen && (
+                                        <>
                                         <span
                                           className="reelstop-vals"
                                           title={text}
@@ -2659,7 +2985,7 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                               // stream by position (feature
                                               // start/end + reelStops start),
                                               // so load every value as-is.
-                                              setFgText(m.values.join(","));
+                                              setFgText((m.fgValues ?? m.values).join(","));
                                             } else {
                                               const spins = freeSpinsFromRng(
                                                 m.values
@@ -2681,10 +3007,14 @@ const ReelStripViewer = forwardRef<ReelStripHandle, Props>(
                                         >
                                           load
                                         </button>
+                                        </>
+                                        )}
                                       </div>
                                     );
                                   })}
                                 </div>
+                                </>
+                                )}
                               </>
                             ))}
                         </>
